@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "v2ray2yaml"
+version = "0.1.0"
+description = "Convert VLESS/VMess links (and base64 subscriptions) into a Clash/Mihomo YAML config. Stdlib-only."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "v2ray2yaml contributors" }]
+keywords = ["vmess", "vless", "clash", "mihomo", "yaml", "subscription"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Topic :: Internet :: Proxy Servers",
+]
+
+[project.scripts]
+v2ray2yaml = "v2ray2yaml.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/local/v2ray2yaml"
+
+[tool.setuptools.packages.find]
+include = ["v2ray2yaml*"]
+exclude = ["tests*"]
