@@ -57,12 +57,17 @@ def to_clash_proxy(
     """
     log = logger or _default_logger
     protocol = normalized["protocol"]
-    name = normalized.get("name") or "proxy"
+    server = normalized["server"]
+    port = int(normalized["port"])
+    # Mirror the parser convention (``f"{protocol}-{server}:{port}"``) when the
+    # upstream dict has no usable name, rather than a generic literal that
+    # masks a class of parser bugs behind a plausible-looking proxy name.
+    name = normalized.get("name") or f"{protocol}-{server}:{port}"
     proxy: Dict[str, Any] = {}
     proxy["name"] = name
     proxy["type"] = protocol
-    proxy["server"] = normalized["server"]
-    proxy["port"] = int(normalized["port"])
+    proxy["server"] = server
+    proxy["port"] = port
     proxy["uuid"] = normalized["uuid"]
 
     if protocol == "vmess":
@@ -138,6 +143,7 @@ def to_clash_proxy(
         if h2_opts:
             proxy["h2-opts"] = h2_opts
     elif network == "tcp" and header_type == "http":
+        # NOTE: Mihomo accepts http-opts without a Host header in current versions; revisit if upstream tightens this.
         http_opts: Dict[str, Any] = {
             "method": "GET",
             "path": [path or "/"],

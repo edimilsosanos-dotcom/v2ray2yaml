@@ -190,3 +190,69 @@ def test_dump_then_load_preserves_yaml12_numeric_strings():
     for k, v in obj.items():
         assert parsed[k] == v
         assert isinstance(parsed[k], str)
+
+
+# ---------------------------------------------------------------------------
+# v2 review issue #1: Unicode line terminators route through double-quote
+# ---------------------------------------------------------------------------
+
+
+def test_dump_escapes_unicode_line_separator_as_unicode_escape():
+    # U+2028 (LINE SEPARATOR) is a YAML 1.2 line break and must not survive
+    # as a raw code point in the output, otherwise a conforming parser will
+    # split the scalar mid-line. It must be escaped via \uNNNN.
+    text = dump({"name": "alpha\u2028beta"})
+    assert text == 'name: "alpha\\u2028beta"\n'
+    # And it must round-trip cleanly through our own loader.
+    assert load(text) == {"name": "alpha\u2028beta"}
+
+
+def test_dump_escapes_nel_and_paragraph_separator():
+    # NEL (U+0085) and PARAGRAPH SEPARATOR (U+2029) likewise.
+    obj = {
+        "nel": "a\u0085b",
+        "ps": "a\u2029b",
+    }
+    text = dump(obj)
+    assert '"a\\u0085b"' in text
+    assert '"a\\u2029b"' in text
+    assert load(text) == obj
+
+
+def test_load_accepts_long_unicode_escape():
+    # \UNNNNNNNN (8 hex digits) must also be accepted on the loader side.
+    assert load('a: "\\U00002028"\n') == {"a": "\u2028"}
+    assert load('a: "\\U0001F600"\n') == {"a": "\U0001f600"}
+
+
+# ---------------------------------------------------------------------------
+# v2 review issue #2: loader must NOT interpret exponent / leading-dot /
+# trailing-dot strings as numbers (the dumper never emits those forms bare,
+# so the loader should treat them as plain strings).
+# ---------------------------------------------------------------------------
+
+
+def test_load_leaves_scientific_notation_as_string():
+    # Pre-v2 behavior: a hand-authored template with bare ``1e5`` loaded as
+    # the string ``"1e5"``. The narrower _LOADER_NUMBER_RE restores that.
+    assert load("a: 1e5\n") == {"a": "1e5"}
+    assert load("a: -1.5E-3\n") == {"a": "-1.5E-3"}
+
+
+def test_load_leaves_leading_dot_and_trailing_dot_as_string():
+    assert load("a: .5\n") == {"a": ".5"}
+    assert load("a: 1.\n") == {"a": "1."}
+    assert load("a: -.5\n") == {"a": "-.5"}
+
+
+def test_load_still_parses_plain_ints_and_floats():
+    # Regression guard: plain decimal int/float must keep working.
+    assert load("a: 0\n") == {"a": 0}
+    assert load("a: 42\n") == {"a": 42}
+    assert load("a: -3\n") == {"a": -3}
+    assert load("a: 1.5\n") == {"a": 1.5}
+    assert load("a: -2.5\n") == {"a": -2.5}
+    # And the types must be correct, not just the values.
+    parsed = load("a: 42\nb: 1.5\n")
+    assert isinstance(parsed["a"], int)
+    assert isinstance(parsed["b"], float)

@@ -9,10 +9,13 @@ emitting Clash/Mihomo configuration files. It supports:
 * Scalars: ``None`` -> ``null``, ``bool`` -> ``true``/``false``,
   ``int``/``float`` via :func:`str`, ``str`` emitted bare, single-quoted,
   or double-quoted. Double-quoted form is selected for any string
-  containing a control character (anything ``< 0x20`` or ``0x7F``) since
-  YAML 1.2 single-quoted scalars have no escape for ``\\n``/``\\t``/etc.
-  Supported double-quote escapes (both on emit and load): ``\\n``, ``\\t``,
-  ``\\r``, ``\\\"``, ``\\\\``, ``\\0``, and ``\\xNN`` for other control chars.
+  containing a control character (anything ``< 0x20`` or ``0x7F``, plus
+  the YAML 1.2 Unicode line terminators ``0x85``/``0x2028``/``0x2029``)
+  since YAML 1.2 single-quoted scalars have no escape for
+  ``\\n``/``\\t``/etc. Supported double-quote escapes (both on emit and
+  load): ``\\n``, ``\\t``, ``\\r``, ``\\\"``, ``\\\\``, ``\\0``, ``\\xNN``
+  for other C0 controls, and ``\\uNNNN`` / ``\\UNNNNNNNN`` for Unicode
+  line terminators.
 
 The loader (:func:`load`) is **only** guaranteed to understand the subset
 that :func:`dump` produces. It intentionally rejects tab indentation and
@@ -74,14 +77,17 @@ _SPECIAL_START = set("-?[]{},")
 
 
 def _has_control_char(s: str) -> bool:
-    """Return True if ``s`` contains any ASCII control character.
+    """Return True if ``s`` contains any control or YAML line-terminator char.
 
     Control characters cannot survive a single-quoted YAML scalar (which
     has no escape syntax), so the emitter must switch to double-quoted.
+    The Unicode line terminators NEL (U+0085), LINE SEPARATOR (U+2028),
+    and PARAGRAPH SEPARATOR (U+2029) are treated as line breaks by a
+    conforming YAML 1.2 parser, so they are included here.
     """
     for ch in s:
         code = ord(ch)
-        if code < 0x20 or code == 0x7F:
+        if code < 0x20 or code == 0x7F or code in (0x85, 0x2028, 0x2029):
             return True
     return False
 
@@ -105,7 +111,7 @@ def _needs_quote(s: str) -> bool:
         if ch in _SPECIAL_ANYWHERE:
             return True
         code = ord(ch)
-        if code < 0x20 or code == 0x7F:
+        if code < 0x20 or code == 0x7F or code in (0x85, 0x2028, 0x2029):
             return True
     return False
 
@@ -127,6 +133,10 @@ def _double_quote(s: str) -> str:
             out.append("\\r")
         elif ch == "\0":
             out.append("\\0")
+        elif code in (0x85, 0x2028, 0x2029):
+            # YAML 1.2 Unicode line terminators: emit as \uNNNN so the
+            # scalar cannot be split mid-line by a conforming parser.
+            out.append(f"\\u{code:04x}")
         elif code < 0x20 or code == 0x7F:
             out.append(f"\\x{code:02x}")
         else:
@@ -386,6 +396,26 @@ def _parse_double_quoted(text: str) -> str:
             except ValueError as exc:
                 raise YAMLError(f"Invalid \\xNN escape in {text!r}: {exc}") from exc
             i += 4
+        elif nxt == "u":
+            if i + 5 >= n:
+                raise YAMLError(f"Truncated \\uNNNN escape in {text!r}")
+            hex_s = body[i + 2 : i + 6]
+            try:
+                out.append(chr(int(hex_s, 16)))
+            except ValueError as exc:
+                raise YAMLError(f"Invalid \\uNNNN escape in {text!r}: {exc}") from exc
+            i += 6
+        elif nxt == "U":
+            if i + 9 >= n:
+                raise YAMLError(f"Truncated \\UNNNNNNNN escape in {text!r}")
+            hex_s = body[i + 2 : i + 10]
+            try:
+                out.append(chr(int(hex_s, 16)))
+            except (ValueError, OverflowError) as exc:
+                raise YAMLError(
+                    f"Invalid \\UNNNNNNNN escape in {text!r}: {exc}"
+                ) from exc
+            i += 10
         else:
             raise YAMLError(
                 f"Unsupported escape '\\{nxt}' in double-quoted string: {text!r}"
@@ -394,13 +424,14 @@ def _parse_double_quoted(text: str) -> str:
 
 
 # Loader-side numeric pattern: only matches the plain decimal int/float forms
-# that ``str(int)`` / ``str(float)`` produce. Special floats (``.inf``, ``.nan``),
-# hex/octal literals, and YAML 1.2 leading-dot forms are intentionally excluded;
-# the dumper always emits those as quoted strings, so the loader never needs
-# to interpret them as numbers.
-_LOADER_NUMBER_RE = re.compile(
-    r"^[-+]?(?:\d+\.\d*|\d*\.\d+|\d+)(?:[eE][-+]?\d+)?$"
-)
+# that ``str(int)`` / ``str(float)`` produce and that the dumper emits bare.
+# Scientific notation (``1e5``), leading-dot (``.5``), trailing-dot (``1.``),
+# special floats (``.inf``, ``.nan``), and hex/octal literals are intentionally
+# excluded: the widened dumper ``_NUMBER_RE`` always quotes those forms, so
+# the loader never needs to interpret them as numbers. This also preserves
+# the pre-fix behavior where hand-authored templates with bare ``1e5``
+# loaded as the string ``"1e5"`` rather than the float ``100000.0``.
+_LOADER_NUMBER_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 
 
 def _parse_scalar(text: str) -> Any:
