@@ -241,3 +241,108 @@ def test_build_config_sets_udp_and_tls_flag():
     # no TLS -> tls is False
     p2 = to_clash_proxy(_vmess_norm(tls_mode=""))
     assert p2["tls"] is False
+
+
+# ---------------------------------------------------------------------------
+# Review issue #2: empty reality-opts when pbk is missing
+# ---------------------------------------------------------------------------
+
+
+def test_reality_without_pbk_omits_reality_opts_and_warns():
+    # A REALITY link with no public key cannot handshake; the mapper must
+    # omit reality-opts entirely (rather than emit an empty dict that
+    # Mihomo accepts but then fails on) and log a warning.
+    warnings: list[str] = []
+    n = _vless_norm(tls_mode="reality", sni="example.com", pbk="", sid="", fp="chrome")
+    p = to_clash_proxy(n, logger=warnings.append)
+    assert "reality-opts" not in p
+    assert p["tls"] is True
+    assert any("reality" in w.lower() and "public" in w.lower() for w in warnings)
+
+
+def test_reality_with_pbk_but_no_sid_still_emits_reality_opts():
+    # Short-id is optional; the mapper must keep reality-opts when pbk is set.
+    n = _vless_norm(tls_mode="reality", pbk="PUBLIC", sid="", fp="chrome")
+    p = to_clash_proxy(n)
+    assert p["reality-opts"] == {"public-key": "PUBLIC"}
+
+
+# ---------------------------------------------------------------------------
+# Review issue #7: grpc with empty service name
+# ---------------------------------------------------------------------------
+
+
+def test_grpc_without_service_name_omits_grpc_opts_and_warns():
+    warnings: list[str] = []
+    # VLESS grpc with no serviceName.
+    n = _vless_norm(network="grpc", service_name="", tls_mode="tls")
+    p = to_clash_proxy(n, logger=warnings.append)
+    assert "grpc-opts" not in p
+    assert p["network"] == "grpc"
+    assert any("grpc" in w.lower() and "service" in w.lower() for w in warnings)
+
+
+def test_vmess_grpc_without_path_omits_grpc_opts_and_warns():
+    warnings: list[str] = []
+    # VMess encodes grpc service name in `path`; empty path -> no opts, warn.
+    n = _vmess_norm(network="grpc", path="", tls_mode="tls")
+    p = to_clash_proxy(n, logger=warnings.append)
+    assert "grpc-opts" not in p
+    assert any("grpc" in w.lower() for w in warnings)
+
+
+# ---------------------------------------------------------------------------
+# Review issue #6: unknown VMess transports should warn
+# ---------------------------------------------------------------------------
+
+
+def test_unknown_vmess_transport_kcp_warns():
+    warnings: list[str] = []
+    n = _vmess_norm(network="kcp")
+    p = to_clash_proxy(n, logger=warnings.append)
+    # The bare network key is preserved for newer Mihomo to handle.
+    assert p["network"] == "kcp"
+    # No transport-specific opts are emitted.
+    assert "ws-opts" not in p and "grpc-opts" not in p and "h2-opts" not in p
+    assert any("kcp" in w.lower() or "unknown transport" in w.lower() for w in warnings)
+
+
+def test_unknown_vmess_transport_quic_httpupgrade_warn():
+    for net in ("quic", "httpupgrade", "domainsocket"):
+        warnings: list[str] = []
+        p = to_clash_proxy(_vmess_norm(network=net), logger=warnings.append)
+        assert p["network"] == net
+        assert any("unknown transport" in w.lower() for w in warnings), (net, warnings)
+
+
+def test_known_transports_do_not_emit_unknown_transport_warning():
+    # Sanity: the ws/tcp/grpc/h2 paths must not spuriously warn about
+    # "unknown transport".
+    for n in (
+        _vmess_norm(network="tcp"),
+        _vmess_norm(network="ws", path="/ws"),
+        _vmess_norm(network="h2", host="h.example.com", path="/h2"),
+        _vless_norm(network="grpc", service_name="svc"),
+    ):
+        warnings: list[str] = []
+        to_clash_proxy(n, logger=warnings.append)
+        assert not any("unknown transport" in w.lower() for w in warnings), (n, warnings)
+
+
+# ---------------------------------------------------------------------------
+# Review issue #4: VMess verify_cert inversion path coverage
+# ---------------------------------------------------------------------------
+
+
+def test_vmess_skip_cert_verify_true_from_verify_cert_false():
+    # The parser inverts verify_cert=False into skip_cert_verify=True; the
+    # mapper must preserve that.
+    n = _vmess_norm(skip_cert_verify=True, tls_mode="tls")
+    p = to_clash_proxy(n)
+    assert p["skip-cert-verify"] is True
+
+
+def test_vmess_skip_cert_verify_false_from_verify_cert_true():
+    n = _vmess_norm(skip_cert_verify=False, tls_mode="tls")
+    p = to_clash_proxy(n)
+    assert p["skip-cert-verify"] is False

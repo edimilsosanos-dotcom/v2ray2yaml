@@ -149,3 +149,32 @@ def test_cli_module_invocation_via_subprocess(tmp_path: Path):
     assert result.returncode == 0, result.stderr
     assert "type: vmess" in result.stdout
     assert "name: subproc" in result.stdout
+
+
+def test_cli_newline_in_fragment_produces_valid_round_trippable_yaml(monkeypatch, capsys):
+    # Review issue #1: a URI fragment that URL-decodes to a string with a
+    # newline must not produce unparseable YAML. The dumper should switch
+    # to double-quoted form and the output must round-trip through our
+    # own loader.
+    from v2ray2yaml.yamlgen import load
+
+    uri = (
+        f"vless://{UUID}@n.example.com:443"
+        "?encryption=none&security=tls&type=tcp#name%0Aevil"
+    )
+    code, out, _ = _run_main(monkeypatch, capsys, [], stdin_text=uri + "\n")
+    assert code == 0
+    # The double-quoted form must be used (no raw newline in the scalar).
+    assert '"name\\nevil"' in out
+    # And the output must parse back through our loader.
+    parsed = load(out)
+    assert parsed["proxies"][0]["name"] == "name\nevil"
+
+
+def test_cli_warns_on_unknown_vmess_transport(monkeypatch, capsys):
+    # Review issue #6: when VMess specifies an unknown transport like `kcp`,
+    # the mapper (called from the CLI) must emit a warning to stderr.
+    uri = _vmess_uri(_vmess_payload(ps="kcp-node", net="kcp"))
+    code, _out, err = _run_main(monkeypatch, capsys, [], stdin_text=uri + "\n")
+    assert code == 0
+    assert "unknown transport" in err.lower() or "kcp" in err.lower()

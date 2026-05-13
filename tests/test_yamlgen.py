@@ -104,3 +104,89 @@ def test_load_rejects_flow_style_collections():
         load("key: [a, b]\n")
     with pytest.raises(YAMLError):
         load("key: {a: b}\n")
+
+
+# ---------------------------------------------------------------------------
+# Control characters + double-quote emitter (v1 review issue #1)
+# ---------------------------------------------------------------------------
+
+
+def test_dump_uses_double_quotes_for_newline_in_scalar():
+    # A scalar containing a raw newline cannot survive single-quoted form.
+    # The dumper must switch to double-quoted with a \n escape.
+    text = dump({"name": "alpha\nbeta"})
+    # The literal newline must NOT appear mid-scalar; the escape must.
+    assert text == 'name: "alpha\\nbeta"\n'
+
+
+def test_dump_double_quotes_escape_other_control_chars():
+    obj = {"v": "tab:\tend", "w": "cr:\rend", "x": "bell:\x07end"}
+    text = dump(obj)
+    # Tab -> \t, CR -> \r, other C0 -> \xNN form.
+    assert '"tab:\\tend"' in text
+    assert '"cr:\\rend"' in text
+    assert '"bell:\\x07end"' in text
+
+
+def test_dump_double_quotes_escape_backslash_and_quote():
+    # Backslash and double quote are only escaped when the string actually
+    # takes the double-quoted path, which happens when the string contains
+    # a control character (single-quoted YAML has no escape syntax for those).
+    obj = {"a": 'has "quote" and \\ backslash\nplus newline'}
+    text = dump(obj)
+    assert text == 'a: "has \\"quote\\" and \\\\ backslash\\nplus newline"\n'
+    # And it must round-trip through the loader.
+    assert load(text) == obj
+
+
+def test_dump_then_load_roundtrips_newline_in_string():
+    # The whole point of the fix: a scalar with a newline must survive a
+    # dump+load cycle through our own loader.
+    obj = {"proxies": [{"name": "alpha\nbeta", "type": "vmess"}]}
+    parsed = load(dump(obj))
+    assert parsed == obj
+    assert parsed["proxies"][0]["name"] == "alpha\nbeta"
+
+
+def test_load_accepts_double_quoted_string():
+    # The loader must now accept double-quoted scalars (the dumper emits them).
+    assert load('a: "plain"\n') == {"a": "plain"}
+    assert load('a: "line1\\nline2"\n') == {"a": "line1\nline2"}
+    assert load('a: "with \\"quote\\""\n') == {"a": 'with "quote"'}
+    assert load('a: "hex\\x09tab"\n') == {"a": "hex\ttab"}
+
+
+# ---------------------------------------------------------------------------
+# Widened _NUMBER_RE (v1 review issue #3)
+# ---------------------------------------------------------------------------
+
+
+def test_dump_quotes_yaml12_hex_and_octal_integer_strings():
+    # Hex / octal integer literals must be quoted so they round-trip as str.
+    assert dump({"x": "0x10"}) == "x: '0x10'\n"
+    assert dump({"x": "0X1F"}) == "x: '0X1F'\n"
+    assert dump({"x": "0o17"}) == "x: '0o17'\n"
+    assert dump({"x": "0O7"}) == "x: '0O7'\n"
+
+
+def test_dump_quotes_yaml12_special_floats_as_strings():
+    assert dump({"x": ".inf"}) == "x: '.inf'\n"
+    assert dump({"x": "-.inf"}) == "x: '-.inf'\n"
+    assert dump({"x": "+.inf"}) == "x: '+.inf'\n"
+    assert dump({"x": ".nan"}) == "x: '.nan'\n"
+    assert dump({"x": ".NaN"}) == "x: '.NaN'\n"
+
+
+def test_dump_quotes_yaml12_scientific_notation_strings():
+    # Strings that look like scientific notation must be quoted.
+    assert dump({"x": "1e5"}) == "x: '1e5'\n"
+    assert dump({"x": "-1.5E-3"}) == "x: '-1.5E-3'\n"
+    assert dump({"x": "+6.022e23"}) == "x: '+6.022e23'\n"
+
+
+def test_dump_then_load_preserves_yaml12_numeric_strings():
+    obj = {"a": "0x10", "b": ".inf", "c": ".nan", "d": "0o17", "e": "1e5"}
+    parsed = load(dump(obj))
+    for k, v in obj.items():
+        assert parsed[k] == v
+        assert isinstance(parsed[k], str)

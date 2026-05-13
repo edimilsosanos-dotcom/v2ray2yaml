@@ -269,3 +269,70 @@ def test_parse_vmess_rejects_non_vmess_uri():
 def test_parse_vless_rejects_non_vless_uri():
     with pytest.raises(ValueError):
         parse_vless("vmess://whatever")
+
+
+# ---------------------------------------------------------------------------
+# Review issue #4: VMess verify_cert -> skip_cert_verify inversion
+# ---------------------------------------------------------------------------
+
+
+def test_parse_vmess_verify_cert_false_inverts_to_skip_cert_verify_true():
+    uri = _vmess_uri(_vmess_payload(verify_cert=False, tls="tls"))
+    d = parse_vmess(uri)
+    assert d["skip_cert_verify"] is True
+
+
+def test_parse_vmess_verify_cert_true_inverts_to_skip_cert_verify_false():
+    uri = _vmess_uri(_vmess_payload(verify_cert=True, tls="tls"))
+    d = parse_vmess(uri)
+    assert d["skip_cert_verify"] is False
+
+
+def test_parse_vmess_verify_cert_string_values_accepted():
+    # Some servers emit the field as a string rather than a bool.
+    d_true = parse_vmess(_vmess_uri(_vmess_payload(verify_cert="true", tls="tls")))
+    d_false = parse_vmess(_vmess_uri(_vmess_payload(verify_cert="false", tls="tls")))
+    assert d_true["skip_cert_verify"] is False
+    assert d_false["skip_cert_verify"] is True
+
+
+def test_parse_vmess_without_verify_cert_leaves_skip_unset():
+    # When the payload carries no verify_cert, the intermediate dict must
+    # hold None so the mapper can omit skip-cert-verify entirely.
+    d = parse_vmess(_vmess_uri(_vmess_payload(tls="tls")))
+    assert d["skip_cert_verify"] is None
+
+
+# ---------------------------------------------------------------------------
+# IPv6 host round-trip (review: test coverage gaps)
+# ---------------------------------------------------------------------------
+
+
+def test_parse_vless_ipv6_host_strips_brackets():
+    # urlparse.hostname returns the IPv6 literal without brackets. The
+    # intermediate dict must carry the bracket-free form so clash.py can
+    # emit `server: <addr>` and the YAML dumper will quote it because of
+    # the colons.
+    uri = f"vless://{UUID}@[2001:db8::1]:443?encryption=none&security=tls&type=tcp#v6"
+    d = parse_vless(uri)
+    assert d["server"] == "2001:db8::1"
+    assert d["port"] == 443
+    assert d["name"] == "v6"
+
+
+def test_ipv6_server_gets_quoted_in_yaml_output():
+    # End-to-end: the colons in an IPv6 literal must trigger the emitter's
+    # quoting so the output remains valid YAML (otherwise `server: 2001:db8::1`
+    # would be parsed as a mapping key).
+    from v2ray2yaml.clash import to_clash_proxy
+    from v2ray2yaml.yamlgen import dump, load
+
+    uri = f"vless://{UUID}@[2001:db8::1]:443?encryption=none&security=tls&type=tcp#v6"
+    proxy = to_clash_proxy(parse_vless(uri))
+    text = dump({"proxies": [proxy]})
+    # The server value must be quoted (either single or double) because of
+    # the colons.
+    assert "server: '2001:db8::1'" in text or 'server: "2001:db8::1"' in text
+    # And must round-trip through our loader back to the original literal.
+    parsed = load(text)
+    assert parsed["proxies"][0]["server"] == "2001:db8::1"

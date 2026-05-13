@@ -7,7 +7,12 @@ emitting Clash/Mihomo configuration files. It supports:
 * ``list`` sequences with ``- `` prefix (and the "first key on dash line"
   idiom for lists of dicts)
 * Scalars: ``None`` -> ``null``, ``bool`` -> ``true``/``false``,
-  ``int``/``float`` via :func:`str`, ``str`` emitted bare or single-quoted.
+  ``int``/``float`` via :func:`str`, ``str`` emitted bare, single-quoted,
+  or double-quoted. Double-quoted form is selected for any string
+  containing a control character (anything ``< 0x20`` or ``0x7F``) since
+  YAML 1.2 single-quoted scalars have no escape for ``\\n``/``\\t``/etc.
+  Supported double-quote escapes (both on emit and load): ``\\n``, ``\\t``,
+  ``\\r``, ``\\\"``, ``\\\\``, ``\\0``, and ``\\xNN`` for other control chars.
 
 The loader (:func:`load`) is **only** guaranteed to understand the subset
 that :func:`dump` produces. It intentionally rejects tab indentation and
@@ -37,13 +42,48 @@ _RESERVED_WORDS = {
     "true", "false", "null", "yes", "no", "on", "off", "~",
 }
 
-_NUMBER_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+# YAML 1.2 core-schema numeric forms that must round-trip as strings when
+# they appear as scalar *strings* (as opposed to ints/floats). We quote any
+# string that would otherwise be parsed as a number by a YAML 1.2 loader.
+#
+# Covered forms:
+#   - Decimal int / float, optionally signed, optional scientific exponent
+#     (e.g. ``42``, ``-3.14``, ``1e-5``, ``+6.022E23``)
+#   - Special floats: ``.inf``, ``-.inf``, ``+.inf``, ``.nan`` (case-insensitive)
+#   - Hex integers: ``0x[0-9a-fA-F]+``
+#   - Octal integers: ``0o[0-7]+``
+_NUMBER_RE = re.compile(
+    r"""
+    ^(?:
+        [-+]?\d+(?:\.\d*)?(?:[eE][-+]?\d+)?        # 1, -1, 1.5, 1., 1e5, -1.5E-3
+      | [-+]?\.\d+(?:[eE][-+]?\d+)?                # .5, -.5e2
+      | [-+]?\.(?:inf|Inf|INF)                     # .inf, -.inf, +.inf
+      | \.(?:nan|NaN|NAN)                          # .nan
+      | 0[xX][0-9a-fA-F]+                          # 0x10
+      | 0[oO][0-7]+                                # 0o17
+    )$
+    """,
+    re.VERBOSE,
+)
 
 # Characters that require quoting when they appear anywhere in the string.
 _SPECIAL_ANYWHERE = set(":#&*!|>'\"%@`")
 
 # Characters that require quoting when they appear at the start of the string.
 _SPECIAL_START = set("-?[]{},")
+
+
+def _has_control_char(s: str) -> bool:
+    """Return True if ``s`` contains any ASCII control character.
+
+    Control characters cannot survive a single-quoted YAML scalar (which
+    has no escape syntax), so the emitter must switch to double-quoted.
+    """
+    for ch in s:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F:
+            return True
+    return False
 
 
 def _needs_quote(s: str) -> bool:
@@ -70,7 +110,37 @@ def _needs_quote(s: str) -> bool:
     return False
 
 
+def _double_quote(s: str) -> str:
+    """Emit ``s`` as a double-quoted YAML scalar with standard escapes."""
+    out = ['"']
+    for ch in s:
+        code = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\0":
+            out.append("\\0")
+        elif code < 0x20 or code == 0x7F:
+            out.append(f"\\x{code:02x}")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
 def _quote(s: str) -> str:
+    # If the string contains control characters, single quotes cannot
+    # represent it (YAML 1.2 single-quoted scalars have no escape syntax),
+    # so fall back to double-quoted form.
+    if _has_control_char(s):
+        return _double_quote(s)
     return "'" + s.replace("'", "''") + "'"
 
 
@@ -238,6 +308,25 @@ def _split_key_value(text: str) -> Tuple[str, str]:
             value = rest[1:].lstrip(" ")
             return key, value
         raise YAMLError(f"Expected ':' after quoted key: {text!r}")
+    if text.startswith('"'):
+        # Scan for closing double quote, honoring backslash escapes.
+        i = 1
+        n = len(text)
+        while i < n:
+            if text[i] == "\\":
+                i += 2
+                continue
+            if text[i] == '"':
+                key = _parse_double_quoted(text[: i + 1])
+                rest = text[i + 1 :]
+                break
+            i += 1
+        else:
+            raise YAMLError(f"Unterminated double-quoted key: {text!r}")
+        if rest.startswith(":"):
+            value = rest[1:].lstrip(" ")
+            return key, value
+        raise YAMLError(f"Expected ':' after double-quoted key: {text!r}")
     # Unquoted key: first ':' followed by space OR end-of-string.
     i = 0
     n = len(text)
@@ -257,6 +346,61 @@ def _looks_like_mapping_entry(text: str) -> bool:
     except YAMLError:
         return False
     return True
+
+
+def _parse_double_quoted(text: str) -> str:
+    """Parse a double-quoted YAML scalar, undoing ``_double_quote``."""
+    if not text.endswith('"') or len(text) < 2:
+        raise YAMLError(f"Unterminated double-quoted string: {text!r}")
+    body = text[1:-1]
+    out: List[str] = []
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        if i + 1 >= n:
+            raise YAMLError(f"Trailing backslash in double-quoted string: {text!r}")
+        nxt = body[i + 1]
+        if nxt == "n":
+            out.append("\n"); i += 2
+        elif nxt == "t":
+            out.append("\t"); i += 2
+        elif nxt == "r":
+            out.append("\r"); i += 2
+        elif nxt == "\\":
+            out.append("\\"); i += 2
+        elif nxt == '"':
+            out.append('"'); i += 2
+        elif nxt == "0":
+            out.append("\0"); i += 2
+        elif nxt == "x":
+            if i + 3 >= n:
+                raise YAMLError(f"Truncated \\xNN escape in {text!r}")
+            hex_s = body[i + 2 : i + 4]
+            try:
+                out.append(chr(int(hex_s, 16)))
+            except ValueError as exc:
+                raise YAMLError(f"Invalid \\xNN escape in {text!r}: {exc}") from exc
+            i += 4
+        else:
+            raise YAMLError(
+                f"Unsupported escape '\\{nxt}' in double-quoted string: {text!r}"
+            )
+    return "".join(out)
+
+
+# Loader-side numeric pattern: only matches the plain decimal int/float forms
+# that ``str(int)`` / ``str(float)`` produce. Special floats (``.inf``, ``.nan``),
+# hex/octal literals, and YAML 1.2 leading-dot forms are intentionally excluded;
+# the dumper always emits those as quoted strings, so the loader never needs
+# to interpret them as numbers.
+_LOADER_NUMBER_RE = re.compile(
+    r"^[-+]?(?:\d+\.\d*|\d*\.\d+|\d+)(?:[eE][-+]?\d+)?$"
+)
 
 
 def _parse_scalar(text: str) -> Any:
@@ -280,12 +424,9 @@ def _parse_scalar(text: str) -> Any:
             raise YAMLError(f"Unterminated single-quoted string: {text!r}")
         return text[1:-1].replace("''", "'")
     if text.startswith('"'):
-        # Double-quoted strings are not emitted by our dumper; reject.
-        raise YAMLError(
-            f"Double-quoted strings are not supported by this minimal loader: {text!r}"
-        )
-    if _NUMBER_RE.match(text):
-        if "." in text:
+        return _parse_double_quoted(text)
+    if _LOADER_NUMBER_RE.match(text):
+        if "." in text or "e" in text or "E" in text:
             return float(text)
         return int(text)
     return text

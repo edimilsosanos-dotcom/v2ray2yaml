@@ -1,12 +1,37 @@
-"""Map normalized URI dicts to Clash/Mihomo proxy dicts and assemble configs."""
+"""Map normalized URI dicts to Clash/Mihomo proxy dicts and assemble configs.
+
+Intermediate-dict convention
+----------------------------
+
+The dict produced by :mod:`v2ray2yaml.parsers` uses a shared key set across
+protocols. One key has a protocol-dependent meaning that is worth calling
+out explicitly:
+
+``path``
+    For VLESS the grpc service name lives in ``service_name`` and ``path``
+    is used only by ``ws``/``h2``/``tcp+http`` transports. For VMess the
+    ``path`` JSON field is overloaded at the URI level: when ``net == 'grpc'``
+    the server puts the grpc service name in ``path``, so the parser keeps
+    it verbatim and :func:`to_clash_proxy` reads ``path`` as the grpc
+    service name for VMess only. See the ``grpc_name`` assignment below.
+"""
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+import sys
+from typing import Any, Callable, Dict, List, Optional
 
 __all__ = ["to_clash_proxy", "build_config", "dedup_names"]
 
+Logger = Callable[[str], None]
+
+
+def _default_logger(msg: str) -> None:
+    print(f"[warn] {msg}", file=sys.stderr)
+
+
 _REALITY_MODES = {"reality", "xtls"}
+_KNOWN_NETWORKS = {"tcp", "ws", "grpc", "h2"}
 
 
 def _bool_tls(tls_mode: str) -> bool:
@@ -14,17 +39,27 @@ def _bool_tls(tls_mode: str) -> bool:
     return tls_mode in ("tls", "reality", "xtls")
 
 
-def to_clash_proxy(normalized: Dict[str, Any]) -> Dict[str, Any]:
+def to_clash_proxy(
+    normalized: Dict[str, Any],
+    logger: Optional[Logger] = None,
+) -> Dict[str, Any]:
     """Convert a normalized VMess/VLESS intermediate dict to a Clash proxy dict.
 
     The output dict is ordered in a way that matches common Clash examples:
     name, type, server, port, uuid, vmess-specific (alterId/cipher), udp,
     tls/servername/flow/client-fingerprint/skip-cert-verify/alpn, network,
     network-specific opts, and finally reality-opts.
+
+    ``logger`` receives warnings for misconfigurations that Clash/Mihomo
+    would otherwise accept silently but fail on at connect time (missing
+    REALITY public key, empty grpc service name, unknown transports).
+    Defaults to a stderr writer.
     """
+    log = logger or _default_logger
     protocol = normalized["protocol"]
+    name = normalized.get("name") or "proxy"
     proxy: Dict[str, Any] = {}
-    proxy["name"] = normalized["name"]
+    proxy["name"] = name
     proxy["type"] = protocol
     proxy["server"] = normalized["server"]
     proxy["port"] = int(normalized["port"])
@@ -80,12 +115,20 @@ def to_clash_proxy(normalized: Dict[str, Any]) -> Dict[str, Any]:
         if ws_opts:
             proxy["ws-opts"] = ws_opts
     elif network == "grpc":
-        # VLESS uses serviceName; VMess overloads `path` for the service name.
+        # VLESS puts the grpc service name in `service_name`; VMess URIs
+        # overload the `path` JSON field to carry it instead. See the
+        # module docstring for the full rule.
         grpc_name = service_name if protocol == "vless" else path
         if grpc_name:
             proxy["grpc-opts"] = {"grpc-service-name": grpc_name}
         else:
-            proxy["grpc-opts"] = {"grpc-service-name": ""}
+            # Mihomo will accept an empty service name and fail at connect
+            # time; surface the misconfiguration at conversion time instead
+            # and omit grpc-opts entirely.
+            log(
+                f"{protocol} proxy {name!r}: network=grpc without a service name; "
+                "omitting grpc-opts (connection will fail until the link is fixed)"
+            )
     elif network == "h2":
         h2_opts: Dict[str, Any] = {}
         if host:
@@ -102,14 +145,30 @@ def to_clash_proxy(normalized: Dict[str, Any]) -> Dict[str, Any]:
         if host:
             http_opts["headers"] = {"Host": [host]}
         proxy["http-opts"] = http_opts
+    elif network not in _KNOWN_NETWORKS:
+        # kcp, quic, httpupgrade, domainsocket, etc. We preserve the value
+        # so a newer Mihomo can still accept it, but warn so the user knows
+        # no transport-specific opts were mapped.
+        log(
+            f"{protocol} proxy {name!r}: unknown transport 'network={network}'; "
+            "emitting bare network key without transport-specific opts"
+        )
 
     if tls_mode == "reality":
-        reality: Dict[str, Any] = {}
         if normalized.get("pbk"):
-            reality["public-key"] = normalized["pbk"]
-        if normalized.get("sid"):
-            reality["short-id"] = normalized["sid"]
-        proxy["reality-opts"] = reality
+            reality: Dict[str, Any] = {"public-key": normalized["pbk"]}
+            if normalized.get("sid"):
+                reality["short-id"] = normalized["sid"]
+            proxy["reality-opts"] = reality
+        else:
+            # No public key means the REALITY handshake cannot succeed.
+            # Emitting an empty reality-opts would silently ship a broken
+            # proxy; warn and skip the block instead.
+            log(
+                f"{protocol} proxy {name!r}: security=reality without a public "
+                "key (pbk); omitting reality-opts (connection will fail until "
+                "the link is fixed)"
+            )
 
     return proxy
 

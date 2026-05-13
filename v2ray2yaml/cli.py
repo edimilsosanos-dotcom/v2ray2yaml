@@ -106,9 +106,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     normalized = parse_links(text)
     proxies = []
+
+    def _warn(msg: str) -> None:
+        print(f"[warn] {msg}", file=sys.stderr)
+
     for n in normalized:
         try:
-            proxies.append(to_clash_proxy(n))
+            proxies.append(to_clash_proxy(n, logger=_warn))
         except Exception as exc:  # noqa: BLE001
             print(f"[warn] skipping proxy due to mapping error: {exc}", file=sys.stderr)
 
