@@ -1,5 +1,7 @@
 # v2ray2yaml
 
+[English](README.md) | [简体中文](README.zh-CN.md)
+
 ## Overview
 
 `v2ray2yaml` is a small, stdlib-only Python 3 CLI that converts **VLESS** and
