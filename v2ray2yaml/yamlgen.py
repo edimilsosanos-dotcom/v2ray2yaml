@@ -195,8 +195,8 @@ def _tokenize(text: str) -> List[Tuple[int, str]]:
     """Return a list of ``(indent, stripped_content)`` for non-blank lines."""
     tokens: List[Tuple[int, str]] = []
     for lineno, raw in enumerate(text.splitlines(), start=1):
-        # Reject tabs in leading whitespace (YAML forbids them)
-        stripped_left = raw.lstrip(" ")
+        # Reject tabs anywhere in the leading whitespace (YAML forbids them).
+        stripped_left = raw.lstrip(" \t")
         leading = raw[: len(raw) - len(stripped_left)]
         if "\t" in leading:
             raise YAMLError(
